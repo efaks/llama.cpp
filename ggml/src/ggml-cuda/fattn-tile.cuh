@@ -385,6 +385,42 @@ static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
 #endif // GGML_USE_HIP
 
+// Load a contiguous D128 Q4_0 tile directly into the half-precision shared layout.
+// Eight lanes cover a block. Each lane expands two bytes into four values.
+template<int nwarps, int rows, int width, int stride, bool check, typename T>
+static __device__ __forceinline__ void flash_attn_load_q4_tile(
+        const block_q4_0 * src, T * tile, int stride_blocks, int row0, int valid_rows) {
+    static_assert(width % QK4_0 == 0);
+    constexpr int lanes_per_row = width / 4;
+    for (int idx = threadIdx.y*32 + threadIdx.x; idx < rows*lanes_per_row; idx += nwarps*32) {
+        const int row = idx / lanes_per_row;
+        const int lane = idx % lanes_per_row;
+        const int pair = lane % 8;
+        half2 lo = __float2half2_rn(0.0f);
+        half2 hi = lo;
+        if (!check || row < valid_rows) {
+            const block_q4_0 & block = src[int64_t(row0 + row)*stride_blocks + lane/8];
+            const int a = block.qs[2*pair];
+            const int b = block.qs[2*pair + 1];
+            const float d = __half2float(block.d);
+            lo = __floats2half2_rn(((a & 15) - 8)*d, ((b & 15) - 8)*d);
+            hi = __floats2half2_rn(((a >> 4) - 8)*d, ((b >> 4) - 8)*d);
+        }
+        const int col = (lane/8)*(QK4_0/2) + pair;
+        if constexpr (std::is_same_v<T, half2>) {
+            tile[row*stride + col] = lo;
+            tile[row*stride + col + QK4_0/4] = hi;
+        } else {
+            const float2 l = __half22float2(lo);
+            const float2 h = __half22float2(hi);
+            tile[row*stride + 2*col] = l.x;
+            tile[row*stride + 2*col + 1] = l.y;
+            tile[row*stride + 2*col + QK4_0/2] = h.x;
+            tile[row*stride + 2*col + QK4_0/2 + 1] = h.y;
+        }
+    }
+}
+
 // Function that performs a single iteration in for the KQ matrix multiplication:
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_K>
@@ -406,8 +442,14 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
 
     constexpr int stride_tile_K = std::is_same_v<T_vec_dot, half2> ? nbatch_K/2 + cpy_ne : nbatch_K + cpy_ne;
-    flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_vec_dot>
-        (K_h2 + k_KQ_0/2, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
+    if constexpr (std::is_same_v<T_K, block_q4_0>) {
+        static_assert(!use_sparse && DKQ == 128);
+        flash_attn_load_q4_tile<nwarps, nbatch_fa, nbatch_K, stride_tile_K, oob_check>(
+            K_h2 + k_KQ_0/QK4_0, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup);
+    } else {
+        flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_vec_dot>
+            (K_h2 + k_KQ_0/2, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
+    }
     __syncthreads();
 
 #ifdef FAST_FP16_AVAILABLE
@@ -633,8 +675,14 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     constexpr int stride_tile_V = std::is_same_v<T_vec_dot, half2> ? DV/2 : DV;
 #pragma unroll
     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
-        flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_V, T_vec_dot>
-            (V_h2, KV_tmp, DV/2, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0, rows);
+        if constexpr (std::is_same_v<T_V, block_q4_0>) {
+            static_assert(!use_sparse && DV == 128);
+            flash_attn_load_q4_tile<nwarps, nbatch_V, DV, stride_tile_V, oob_check>(
+                V_h2, KV_tmp, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0);
+        } else {
+            flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_V, T_vec_dot>
+                (V_h2, KV_tmp, DV/2, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0, rows);
+        }
         __syncthreads();
 
 #ifdef FAST_FP16_AVAILABLE
@@ -730,8 +778,11 @@ static __global__ void flash_attn_tile(
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
         const fattn_bias_indexed bias) {
 #ifdef FLASH_ATTN_AVAILABLE
-    using T_K = decltype(ggml_cuda_fattn_kv_dtype<type_K>());
-    using T_V = decltype(ggml_cuda_fattn_kv_dtype<type_V>());
+    static_assert(type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q4_0);
+    static_assert(type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_Q4_0);
+    static_assert(type_K != GGML_TYPE_Q4_0 || (!use_kv_rows && !use_sparse));
+    using T_K = std::conditional_t<type_K == GGML_TYPE_Q4_0, block_q4_0, half2>;
+    using T_V = std::conditional_t<type_V == GGML_TYPE_Q4_0, block_q4_0, half2>;
 
     const float2 * GGML_CUDA_RESTRICT Q        = Q_ptr;
     const T_K    * GGML_CUDA_RESTRICT K        = (const T_K *) K_ptr;

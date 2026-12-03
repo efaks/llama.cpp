@@ -615,10 +615,22 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
     vec_case(ctx, dst);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+template<int cols>
+static void ggml_cuda_flash_attn_q4_indexed_tile(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const int nwarps = ggml_cuda_fattn_tile_get_nthreads(128, 128, cols, cc) / 32;
+    const int batch = ggml_cuda_fattn_tile_get_nbatch_fa(128, 128, cols, cc);
+    fattn_kernel_t kernel = flash_attn_tile<128, 128, cols, 1, false, true, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, false>;
+    launch_fattn<128, cols, 1, block_q4_0, block_q4_0>(ctx, dst, kernel, nwarps, 0, batch, false, false, false, false, 32);
+}
+#endif
+
 // Best FlashAttention kernel for a specific GPU:
 enum best_fattn_kernel {
     BEST_FATTN_KERNEL_NONE    =   0,
     BEST_FATTN_KERNEL_TILE    = 200,
+    BEST_FATTN_KERNEL_Q4_TILE = 201,
     BEST_FATTN_KERNEL_VEC     = 100,
     BEST_FATTN_KERNEL_MMA_F16 = 400,
 };
@@ -749,6 +761,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
             return BEST_FATTN_KERNEL_VEC;
         }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        static const bool direct_q4 = std::getenv("GGML_CUDA_DISABLE_Q4_INDEXED_TILE") == nullptr;
+        if (direct_q4 && cc == GGML_CUDA_CC_TURING && Q->ne[0] == 128 && K->ne[0] == 128 &&
+                V->ne[0] == 128 && K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0 &&
+                !kv_rows && mask && logit_softcap == 0.0f && Q->ne[1] > 1) {
+            return BEST_FATTN_KERNEL_Q4_TILE;
+        }
+#endif
         return BEST_FATTN_KERNEL_TILE;
     }
 
@@ -909,6 +929,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
             need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
         } break;
+        case BEST_FATTN_KERNEL_Q4_TILE:
         case BEST_FATTN_KERNEL_NONE:
             break;
     }
@@ -922,6 +943,17 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+        case BEST_FATTN_KERNEL_Q4_TILE:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (dst->src[0]->ne[1] > 16) {
+                ggml_cuda_flash_attn_q4_indexed_tile<32>(ctx, dst);
+            } else if (dst->src[0]->ne[1] > 4) {
+                ggml_cuda_flash_attn_q4_indexed_tile<8>(ctx, dst);
+            } else {
+                ggml_cuda_flash_attn_q4_indexed_tile<2>(ctx, dst);
+            }
+            break;
+#endif
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
