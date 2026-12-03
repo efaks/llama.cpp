@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <cstdlib>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -4523,11 +4524,15 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
 
-    inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
+    // The distance is clipped to extent. A narrow index saves two bytes per key/query pair.
+    static const bool narrow_bias = std::getenv("LLAMA_INKLING_I16_BIAS") != nullptr;
+    const bool use_i16 = narrow_bias && cparams.flash_attn && model.n_devices() == 1 &&
+                         std::strncmp(ggml_backend_dev_name(model.dev_layer(0)), "CUDA", 4) == 0;
+    inp->self_rel_pos = ggml_new_tensor_2d(ctx0, use_i16 && extent <= INT16_MAX ? GGML_TYPE_I16 : GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
     ggml_set_input(inp->self_rel_pos);
     ggml_set_name(inp->self_rel_pos, "attn_inp_rel_pos");
 
-    inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
+    inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, use_i16 && extent_swa <= INT16_MAX ? GGML_TYPE_I16 : GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
     ggml_set_input(inp->self_rel_pos_swa);
     ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
 

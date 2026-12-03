@@ -2143,22 +2143,31 @@ bool llama_kv_cache::has_cell_ext() const {
 }
 
 void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
-    GGML_ASSERT(dst->type == GGML_TYPE_I32);
     const int64_t n_kv = dst->ne[0];
     GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[1] == ubatch->n_tokens);
     // As with the attention mask, fill host-visible graph inputs in place.
     const bool host = ggml_backend_buffer_is_host(dst->buffer);
-    std::vector<int32_t> staging(host ? 0 : ggml_nelements(dst));
-    int32_t * data = host ? static_cast<int32_t *>(dst->data) : staging.data();
-    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
-        const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
-        for (int64_t j = 0; j < n_kv; ++j) {
-            const int64_t distance = cells.is_empty(j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(j);
-            data[i*n_kv + j] = distance >= 0 && distance < extent ? distance : extent;
+    auto fill = [&](auto index_value) {
+        using index_type = decltype(index_value);
+        std::vector<index_type> staging(host ? 0 : ggml_nelements(dst));
+        index_type * data = host ? static_cast<index_type *>(dst->data) : staging.data();
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
+            for (int64_t j = 0; j < n_kv; ++j) {
+                const int64_t distance = cells.is_empty(j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(j);
+                data[i*n_kv + j] = distance >= 0 && distance < extent ? distance : extent;
+            }
         }
-    }
-    if (!host) {
-        ggml_backend_tensor_set(dst, staging.data(), 0, ggml_nbytes(dst));
+        if (!host) {
+            ggml_backend_tensor_set(dst, staging.data(), 0, ggml_nbytes(dst));
+        }
+    };
+    if (dst->type == GGML_TYPE_I16) {
+        GGML_ASSERT(extent <= INT16_MAX);
+        fill(int16_t{});
+    } else {
+        GGML_ASSERT(dst->type == GGML_TYPE_I32);
+        fill(int32_t{});
     }
 }
 

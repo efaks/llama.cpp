@@ -22,17 +22,19 @@
 
 struct fattn_bias_indexed {
     const float   * bias;
-    const int32_t * bias_idxs;
+    const char * bias_idxs;
     int64_t n_bins;
     int64_t n_keys;
     int64_t query_stride;
+    int index_bytes;
 
     __device__ fattn_bias_indexed for_head(int64_t first_query, int head) const {
-        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride};
+        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys*index_bytes, n_bins, n_keys, query_stride, index_bytes};
     }
 
     __device__ float add(float mask, int query, int key) const {
-        const int bin = bias_idxs[query*n_keys + key];
+        const int64_t i = query*n_keys + key;
+        const int bin = index_bytes == sizeof(int16_t) ? ((const int16_t *) bias_idxs)[i] : ((const int32_t *) bias_idxs)[i];
         return bin >= 0 && bin < n_bins ? mask + bias[query*query_stride + bin] : mask;
     }
 };
@@ -1637,10 +1639,11 @@ void launch_fattn(
         mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
         mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
-                           bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
+                           bias_indexed ? (const char *) bias_idxs->data : nullptr,
                            bias_indexed ? bias->ne[0] : 0,
                            bias_indexed ? bias_idxs->ne[0] : 0,
-                           bias_indexed ? bias->ne[0]*bias->ne[1] : 0}
+                           bias_indexed ? bias->ne[0]*bias->ne[1] : 0,
+                           bias_indexed ? int(ggml_type_size(bias_idxs->type)) : 0}
     );
     CUDA_CHECK(cudaGetLastError());
 
