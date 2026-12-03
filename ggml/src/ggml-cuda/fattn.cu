@@ -616,13 +616,24 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-template<int cols>
-static void ggml_cuda_flash_attn_q4_indexed_tile(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+template<bool indexed, int cols>
+static void ggml_cuda_flash_attn_q4_tile(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const int nwarps = ggml_cuda_fattn_tile_get_nthreads(128, 128, cols, cc) / 32;
     const int batch = ggml_cuda_fattn_tile_get_nbatch_fa(128, 128, cols, cc);
-    fattn_kernel_t kernel = flash_attn_tile<128, 128, cols, 1, false, true, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, false>;
+    fattn_kernel_t kernel = flash_attn_tile<128, 128, cols, 1, false, indexed, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, false>;
     launch_fattn<128, cols, 1, block_q4_0, block_q4_0>(ctx, dst, kernel, nwarps, 0, batch, false, false, false, false, 32);
+}
+
+template<bool indexed>
+static void ggml_cuda_flash_attn_q4_tile_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->src[0]->ne[1] > 16) {
+        ggml_cuda_flash_attn_q4_tile<indexed, 32>(ctx, dst);
+    } else if (dst->src[0]->ne[1] > 4) {
+        ggml_cuda_flash_attn_q4_tile<indexed, 8>(ctx, dst);
+    } else {
+        ggml_cuda_flash_attn_q4_tile<indexed, 2>(ctx, dst);
+    }
 }
 #endif
 
@@ -771,6 +782,19 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 #endif
         return BEST_FATTN_KERNEL_TILE;
     }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Allow a speculative draft to trade the MMA conversion workspace for a direct Q4 tile.
+    static const bool direct_draft = std::getenv("GGML_CUDA_Q4_DIRECT_TILE") != nullptr;
+    if (direct_draft && cc == GGML_CUDA_CC_TURING && Q->ne[0] == 128 && K->ne[0] == 128 &&
+            V->ne[0] == 128 && K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0 &&
+            !kv_rows && mask && mask->ne[2] == 1 && max_bias == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f) {
+        if (Q->ne[1] == 1 && n_kv % FATTN_KQ_STRIDE == 0 && ggml_cuda_get_fattn_vec_case(128, K->type, V->type)) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
+        return BEST_FATTN_KERNEL_Q4_TILE;
+    }
+#endif
 
     if (mask && mask->ne[2] != 1) {
         // the kv_rows mask is compacted per sequence, it has no head dimension
@@ -945,12 +969,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_Q4_TILE:
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-            if (dst->src[0]->ne[1] > 16) {
-                ggml_cuda_flash_attn_q4_indexed_tile<32>(ctx, dst);
-            } else if (dst->src[0]->ne[1] > 4) {
-                ggml_cuda_flash_attn_q4_indexed_tile<8>(ctx, dst);
+            if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
+                ggml_cuda_flash_attn_q4_tile_dispatch<true>(ctx, dst);
             } else {
-                ggml_cuda_flash_attn_q4_indexed_tile<2>(ctx, dst);
+                ggml_cuda_flash_attn_q4_tile_dispatch<false>(ctx, dst);
             }
             break;
 #endif
