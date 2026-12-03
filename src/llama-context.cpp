@@ -3279,6 +3279,22 @@ llm_graph_cb llama_context::graph_get_cb() const {
             ggml_set_name(cur, name);
         }
 
+        // For a large prompt, amortize one layer's host-to-device expert transfer over the batch.
+        // The scheduler reuses the weight staging area between splits. Decode keeps its normal placement.
+        static const bool stage_experts = std::getenv("LLAMA_INKLING_STAGE_PREFILL") != nullptr;
+        if (stage_experts && (model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_INKLING2) &&
+            il >= 0 && ubatch.n_tokens >= 128 && cur->op == GGML_OP_MUL_MAT_ID &&
+            cur->src[0]->buffer && ggml_backend_buffer_is_host(cur->src[0]->buffer)) {
+            const auto device = model.dev_layer(il);
+            for (const auto & backend : backends) {
+                if (ggml_backend_get_device(backend.get()) == device && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                    ggml_backend_supports_op(backend.get(), cur)) {
+                    ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                    break;
+                }
+            }
+        }
+
         // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
         // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
         // FIXME: fix in ggml_backend_sched
