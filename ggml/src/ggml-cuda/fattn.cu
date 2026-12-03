@@ -622,12 +622,15 @@ static void ggml_cuda_flash_attn_q4_tile(ggml_backend_cuda_context & ctx, ggml_t
     const int nwarps = ggml_cuda_fattn_tile_get_nthreads(128, 128, cols, cc) / 32;
     const int batch = ggml_cuda_fattn_tile_get_nbatch_fa(128, 128, cols, cc);
     fattn_kernel_t kernel = flash_attn_tile<128, 128, cols, 1, false, indexed, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, false>;
-    launch_fattn<128, cols, 1, block_q4_0, block_q4_0>(ctx, dst, kernel, nwarps, 0, batch, false, false, false, false, 32);
+    launch_fattn<128, cols, 1, block_q4_0, block_q4_0, indexed>(ctx, dst, kernel, nwarps, 0, batch, false, false, false, false, 32);
 }
 
 template<bool indexed>
 static void ggml_cuda_flash_attn_q4_tile_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    if (dst->src[0]->ne[1] > 16) {
+    static const bool wide = std::getenv("GGML_CUDA_Q4_TILE64") != nullptr;
+    if (wide && dst->src[0]->ne[1] >= 256) {
+        ggml_cuda_flash_attn_q4_tile<indexed, 64>(ctx, dst);
+    } else if (dst->src[0]->ne[1] > 16) {
         ggml_cuda_flash_attn_q4_tile<indexed, 32>(ctx, dst);
     } else if (dst->src[0]->ne[1] > 4) {
         ggml_cuda_flash_attn_q4_tile<indexed, 8>(ctx, dst);

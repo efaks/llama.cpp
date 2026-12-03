@@ -15459,6 +15459,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100, nb, 1, 33, false, true, GGML_TYPE_Q4_0, 0.0f, false, true, 0, false, true));
     }
 
+    // For packed causal masks the large prefill tile skips suffixes that are masked for all queries.
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 1, 1, 1024, 1024, 1, 33, false, true,
+                                                                 GGML_TYPE_Q4_0, 0.0f, true, true, 0, false, true));
+
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));

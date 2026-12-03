@@ -1315,7 +1315,7 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
 }
 
-template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
+template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride, bool scan_position_mask = false>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
     const int nwarps, const size_t nbytes_shared,
@@ -1486,7 +1486,10 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
-    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+    // Packed positions use ordinary finite relative biases and a causal mask of zero or -infinity.
+    // The existing tile bound can therefore discard fully masked suffixes before K/V dequantization.
+    const bool can_scan = !bias_indexed || (scan_position_mask && bias_idxs->ne[0] != mask->ne[0]);
+    const bool scan_mask = can_scan && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
