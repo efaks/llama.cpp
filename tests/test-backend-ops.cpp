@@ -14539,6 +14539,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // Turing IQ2_XXS selected experts with the Inkling input width and eight selected experts.
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 16, 8, false, 768, 1, 2304));
+    test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 16, 8, false, 768, 1, 2304, 1));
+
     // n_used == n_mats, so every expert can be skipped
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 4, 4, false, 512, 64, 256, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, 1, 0, false, true));
@@ -15407,6 +15411,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 4, 5000, 512, 2, n_slices, type_KV));
         }
     }
+
+    // Non-indexed Q4 draft attention with a partial query tile.
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {3, 1}, 1024, 67, true, false, 0, 0, GGML_PREC_F32,
+                                                    GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
 
     // flash attention with an indexed bias (Inkling 2 relative-position bias)
     for (bool kv_rows : {false, true}) {
