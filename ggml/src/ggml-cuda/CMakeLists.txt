@@ -135,6 +135,10 @@ if (CUDAToolkit_FOUND)
         add_compile_definitions(GGML_CUDA_USE_GRAPHS)
     endif()
 
+    if (GGML_CUDA_SM75_IQ2_TABLE)
+        set_property(SOURCE mmvq.cu APPEND PROPERTY COMPILE_DEFINITIONS GGML_CUDA_SM75_IQ2_TABLE)
+    endif()
+
     if (GGML_CUDA_FORCE_MMQ)
         add_compile_definitions(GGML_CUDA_FORCE_MMQ)
     endif()
