@@ -17743,7 +17743,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
                 if (ggml_flash_attn_ext_bias_is_indexed(op) &&
-                    (op->src[7]->type != GGML_TYPE_I32 || (uint64_t)ggml_nelements(op->src[6]) > UINT32_MAX ||
+                    (op->src[7]->type != GGML_TYPE_I32 || op->src[7]->ne[0] != op->src[3]->ne[0] || (uint64_t)ggml_nelements(op->src[6]) > UINT32_MAX ||
                      (uint64_t)ggml_nelements(op->src[7]) > UINT32_MAX)) {
                     return false;
                 }

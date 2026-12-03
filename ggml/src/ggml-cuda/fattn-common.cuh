@@ -33,6 +33,14 @@ struct fattn_bias_indexed {
     }
 
     __device__ float add(float mask, int query, int key) const {
+        // With one stream index_bytes == 0 means packed key positions followed by query positions.
+        if (index_bytes == 0) {
+            const int32_t * pos = (const int32_t *) bias_idxs;
+            const int32_t kp = pos[key];
+            const int64_t distance = int64_t(pos[n_keys + query]) - kp;
+            const int64_t bin = kp != INT32_MIN && distance >= 0 && distance < n_bins ? distance : n_bins - 1;
+            return mask + bias[query*query_stride + bin];
+        }
         const int64_t i = query*n_keys + key;
         const int bin = index_bytes == sizeof(int16_t) ? ((const int16_t *) bias_idxs)[i] : ((const int32_t *) bias_idxs)[i];
         return bin >= 0 && bin < n_bins ? mask + bias[query*query_stride + bin] : mask;
@@ -1641,9 +1649,9 @@ void launch_fattn(
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
                            bias_indexed ? (const char *) bias_idxs->data : nullptr,
                            bias_indexed ? bias->ne[0] : 0,
-                           bias_indexed ? bias_idxs->ne[0] : 0,
+                           bias_indexed ? mask->ne[0] : 0,
                            bias_indexed ? bias->ne[0]*bias->ne[1] : 0,
-                           bias_indexed ? int(ggml_type_size(bias_idxs->type)) : 0}
+                           bias_indexed && bias_idxs->ne[0] == mask->ne[0] ? int(ggml_type_size(bias_idxs->type)) : 0}
     );
     CUDA_CHECK(cudaGetLastError());
 

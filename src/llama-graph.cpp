@@ -1539,8 +1539,11 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= can_reuse_kq_mask(inp_attn->self_attn_mask.raw, attn_ctx->get_base(), params.ubatch, params.cparams);
 
-    res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
-    res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
+    auto fits_bias = [&](const ggml_tensor * idx, int64_t n_kv) {
+        return position_bias ? idx->ne[0] == n_kv + params.ubatch.n_tokens :
+                               idx->ne[0] == n_kv && idx->ne[1] == params.ubatch.n_tokens;
+    };
+    res &= fits_bias(self_rel_pos, attn_ctx->get_base()->get_n_kv());
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
@@ -1549,8 +1552,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= can_reuse_kq_mask(inp_attn->self_attn_mask_swa.raw, attn_ctx->get_swa(), params.ubatch, params.cparams);
 
-    res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
-    res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+    res &= fits_bias(self_rel_pos_swa, attn_ctx->get_swa()->get_n_kv());
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -4526,13 +4528,23 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
 
     // The distance is clipped to extent. A narrow index saves two bytes per key/query pair.
     static const bool narrow_bias = std::getenv("LLAMA_INKLING_I16_BIAS") != nullptr;
-    const bool use_i16 = narrow_bias && cparams.flash_attn && model.n_devices() == 1 &&
-                         std::strncmp(ggml_backend_dev_name(model.dev_layer(0)), "CUDA", 4) == 0;
-    inp->self_rel_pos = ggml_new_tensor_2d(ctx0, use_i16 && extent <= INT16_MAX ? GGML_TYPE_I16 : GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
+    static const bool positions = std::getenv("LLAMA_INKLING_POSITION_BIAS") != nullptr;
+    const bool cuda = cparams.flash_attn && model.n_devices() == 1 &&
+                      std::strncmp(ggml_backend_dev_name(model.dev_layer(0)), "CUDA", 4) == 0;
+    inp->position_bias = positions && cuda && cparams.n_seq_max == 1;
+    auto new_indices = [&](int64_t n_kv, uint32_t max_distance) {
+        if (inp->position_bias) {
+            return ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv + ubatch.n_tokens);
+        }
+        const ggml_type type = narrow_bias && cuda && max_distance <= INT16_MAX ? GGML_TYPE_I16 : GGML_TYPE_I32;
+        return ggml_new_tensor_2d(ctx0, type, n_kv, ubatch.n_tokens);
+    };
+
+    inp->self_rel_pos = new_indices(attn_ctx->get_base()->get_n_kv(), extent);
     ggml_set_input(inp->self_rel_pos);
     ggml_set_name(inp->self_rel_pos, "attn_inp_rel_pos");
 
-    inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, use_i16 && extent_swa <= INT16_MAX ? GGML_TYPE_I16 : GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
+    inp->self_rel_pos_swa = new_indices(attn_ctx->get_swa()->get_n_kv(), extent_swa);
     ggml_set_input(inp->self_rel_pos_swa);
     ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
 

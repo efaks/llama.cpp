@@ -836,8 +836,9 @@ public:
     llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
 
     // distance from the token to the cell, extent for the empty, future and more distant cells
-    ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
-    ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
+    bool position_bias = false; // one stream: concatenate cache and query positions
+    ggml_tensor * self_rel_pos     = nullptr;
+    ggml_tensor * self_rel_pos_swa = nullptr;
 
     const uint32_t extent;
     const uint32_t extent_swa;

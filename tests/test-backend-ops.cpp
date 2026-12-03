@@ -10727,11 +10727,12 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
     const int64_t n_kv_max; // sparse hint
 
     const bool narrow;
+    const bool positions;
     std::vector<int32_t> rows;
     std::vector<int64_t> visible;
 
     std::string vars() override {
-        return VARS_TO_STR15(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, logit_softcap, mask_row, causal, n_kv_max, narrow);
+        return VARS_TO_STR16(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, logit_softcap, mask_row, causal, n_kv_max, narrow, positions);
     }
 
     double max_nmse_err() override {
@@ -10740,9 +10741,9 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
 
     test_flash_attn_ext_bias_indexed(int64_t hs = 128, int64_t nh = 2, int64_t gqa = 3, int64_t kv = 768, int64_t nb = 7, int64_t n_stream = 2,
                                      int64_t n_bins = 17, bool kv_rows = false, bool sinks = true, ggml_type type_KV = GGML_TYPE_F16,
-                                     float logit_softcap = 0.0f, bool mask_row = false, bool causal = false, int64_t n_kv_max = 0, bool narrow = false)
+                                     float logit_softcap = 0.0f, bool mask_row = false, bool causal = false, int64_t n_kv_max = 0, bool narrow = false, bool positions = false)
         : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_stream(n_stream), n_bins(n_bins), kv_rows(kv_rows), sinks(sinks), type_KV(type_KV),
-          logit_softcap(logit_softcap), mask_row(mask_row), causal(causal), n_kv_max(n_kv_max), narrow(narrow) {}
+          logit_softcap(logit_softcap), mask_row(mask_row), causal(causal), n_kv_max(n_kv_max), narrow(narrow), positions(positions) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_stream);
@@ -10765,7 +10766,8 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
         ggml_tensor * bias = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_bins, nh*gqa, nb*n_stream);
         ggml_set_name(bias, "bias");
 
-        ggml_tensor * bias_idxs = ggml_new_tensor_2d(ctx, narrow ? GGML_TYPE_I16 : GGML_TYPE_I32, kv, nb*n_stream);
+        ggml_tensor * bias_idxs = positions ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv + nb) :
+                                              ggml_new_tensor_2d(ctx, narrow ? GGML_TYPE_I16 : GGML_TYPE_I32, kv, nb*n_stream);
         ggml_set_name(bias_idxs, "bias_idxs");
 
         ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hs), 0.0f, logit_softcap);
@@ -10834,6 +10836,17 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
                 ggml_fp32_to_fp16_row(f.data(), h.data(), f.size());
                 ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
             } else if (strcmp(t->name, "bias_idxs") == 0) {
+                if (positions) {
+                    std::vector<int32_t> pos(kv + nb);
+                    for (int k = 0; k < kv; ++k) {
+                        pos[k] = k % 19 == 7 ? INT32_MIN : (13*k) % kv;
+                    }
+                    for (int q = 0; q < nb; ++q) {
+                        pos[kv + q] = visible[q] - 1;
+                    }
+                    ggml_backend_tensor_set(t, pos.data(), 0, ggml_nbytes(t));
+                    continue;
+                }
                 std::vector<int32_t> idx(ggml_nelements(t));
                 std::uniform_int_distribution<int32_t> dis(0, n_bins - 1);
                 for (auto & i : idx) {
@@ -15435,6 +15448,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nb : {3, 7, 65}) {
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100, nb, 2, 33, false, true, GGML_TYPE_Q4_0, 0.0f, false, true));
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100, nb, 2, 33, false, true, GGML_TYPE_Q4_0, 0.0f, false, true, 0, true));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100, nb, 1, 33, false, true, GGML_TYPE_Q4_0, 0.0f, false, true, 0, false, true));
     }
 
     // sparse mask with large batch size

@@ -2142,8 +2142,23 @@ bool llama_kv_cache::has_cell_ext() const {
     return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
 }
 
-void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
-    const int64_t n_kv = dst->ne[0];
+void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, uint32_t n_kv) const {
+    if (dst->ne[0] != n_kv) {
+        GGML_ASSERT(dst->type == GGML_TYPE_I32 && ggml_is_contiguous(dst) && ubatch->n_seqs_unq == 1);
+        GGML_ASSERT(dst->ne[0] == int64_t(n_kv) + ubatch->n_tokens && ggml_is_vector(dst));
+        const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[0][0]));
+        const bool host = ggml_backend_buffer_is_host(dst->buffer);
+        std::vector<int32_t> staging(host ? 0 : dst->ne[0]);
+        int32_t * pos = host ? static_cast<int32_t *>(dst->data) : staging.data();
+        for (uint32_t k = 0; k < n_kv; ++k) {
+            pos[k] = cells.is_empty(k) ? INT32_MIN : cells.pos_get(k);
+        }
+        std::copy_n(ubatch->pos, ubatch->n_tokens, pos + n_kv);
+        if (!host) {
+            ggml_backend_tensor_set(dst, pos, 0, ggml_nbytes(dst));
+        }
+        return;
+    }
     GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[1] == ubatch->n_tokens);
     // As with the attention mask, fill host-visible graph inputs in place.
     const bool host = ggml_backend_buffer_is_host(dst->buffer);
@@ -3280,7 +3295,7 @@ void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tenso
 }
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
-    kv->set_input_relative_pos(dst, ubatch, extent);
+    kv->set_input_relative_pos(dst, ubatch, extent, n_kv);
 }
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {

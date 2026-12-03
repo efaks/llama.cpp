@@ -5701,6 +5701,11 @@ static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) 
         !ggml_is_contiguous(bias_idxs) || !ggml_is_matrix(bias_idxs)) {
         return false;
     }
+    // One stream can encode relative bins with one key position and one query position each.
+    if (bias_idxs->type == GGML_TYPE_I32 && !rows && q->ne[3] == 1 && ggml_is_vector(bias_idxs) &&
+        bias_idxs->ne[0] - mask->ne[0] == q->ne[1]) {
+        return true;
+    }
     if (bias_idxs->ne[0] != mask->ne[0] || bias_idxs->ne[1] != bias->ne[2]) {
         return false;
     }
